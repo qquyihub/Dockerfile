@@ -150,6 +150,8 @@ CMD ["python", "app.py"]
 | `DOCKERHUB_USERNAME` | Docker Hub 用户名或组织命名空间 |
 | `DOCKERHUB_TOKEN` | Docker Hub Access Token，需有目标仓库推送权限 |
 
+Dockerfile 示例中的 `ARG IMAGE_NAME=your-image` 是占位值。Pull Request 阶段可以保留它进行验证，但正式推送前必须改成真正的 Docker Hub 仓库名；工作流会拒绝把占位名称推送出去。
+
 例如，当 `DOCKERHUB_USERNAME=uyihub`、Dockerfile 中 `ARG IMAGE_NAME=my-service` 时，生成的镜像为：
 
 ```text
