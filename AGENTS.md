@@ -5,7 +5,7 @@
 ## 1. 唯一配置入口
 
 Dockerfile 第一个 `FROM` 之前的全局 ARG 用于声明：
-- `IMAGE_NAME`：Docker Hub 仓库名，不含 namespace、斜杠和标签。
+- `IMAGE_NAME`：唯一的 Docker Hub 仓库名，不含 namespace、斜杠和标签。一个 GitHub 仓库只对应一个 Docker Hub 仓库，不得实现多仓库发布。
 - `IMAGE_TAGS`：逗号分隔的发布标签。
 - `BUILD_PLATFORMS`：受支持的构建平台。
 - 其他全局 ARG：普通非敏感构建参数，全部自动传入 BuildKit。
@@ -15,7 +15,9 @@ Dockerfile 第一个 `FROM` 之前的全局 ARG 用于声明：
 - 每个 ARG 独占一行，格式为 `ARG KEY=value`。
 - 同名 ARG 不允许重复。
 - 普通全局 ARG 若需在某个 build stage 内使用，必须在该 stage 中再次声明。
-- 禁止通过 ARG 或 build-arg 传递秘密。
+- 禁止通过 ARG 或 build-arg 传递秘密；拒绝名称明显表示密码、令牌、凭据、私钥等敏感用途的 ARG。
+- 构建前执行仓库秘密扫描；失败时日志不得输出匹配到的秘密内容，也不得上传包含秘密匹配详情的报告。
+- Docker Hub 凭据只通过 GitHub Repository Secrets 使用，禁止 echo、写入 GITHUB_OUTPUT、镜像标签或 Docker build args。
 - Dockerfile 路径固定为仓库根目录 `Dockerfile`，构建上下文固定为仓库根目录 `.`。
 - 一个仓库对应一个 Docker Hub 镜像仓库；如需多个独立镜像输出，应使用独立仓库或另行设计明确的 target 矩阵。
 
