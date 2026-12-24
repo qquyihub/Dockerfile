@@ -173,6 +173,10 @@ jobs:
           image=""
           tags_output=""
           if [[ "${publish_enabled}" == "true" ]]; then
+            [[ "${image_name}" != "your-image" ]] || {
+              echo "::error::请先将 Dockerfile 中的 ARG IMAGE_NAME=your-image 改为实际 Docker Hub 仓库名，再发布。"
+              exit 1
+            }
             [[ -n "${DOCKERHUB_USERNAME}" ]] || {
               echo "::error::请配置 Repository secret：DOCKERHUB_USERNAME。"
               exit 1
