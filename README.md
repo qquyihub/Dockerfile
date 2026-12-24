@@ -4,11 +4,11 @@
 
 ## 核心原则：只修改 Dockerfile
 
-**每个项目只需要修改仓库根目录的 `Dockerfile`。** GitHub Actions 会自动读取 Dockerfile 第一个 `FROM` 之前的全局 `ARG`，从中发现镜像名称、标签、目标架构以及全部构建参数。
+**每个项目只需要修改仓库根目录的 `Dockerfile`。** GitHub Actions 会自动读取 Dockerfile 第一个 `FROM` 之前的全局 `ARG`，从中发现唯一的 Docker Hub 镜像仓库名称、标签、目标架构以及普通构建参数。一个 GitHub 仓库只发布到一个 Docker Hub 镜像仓库；不支持在同一次运行中发布多个镜像仓库。
 
 换一种基础镜像、增加系统依赖、复制应用文件、改变启动命令、调整标签或切换构建架构，都在 Dockerfile 中完成。不需要为每个镜像去修改 workflow、Repository Variables 或手动运行输入。
 
-唯一需要在仓库初始化时配置的是 Docker Hub 发布凭据（两个 Secrets）；凭据不属于镜像构建配置。
+唯一需要在仓库初始化时配置的是 Docker Hub 发布凭据（两个 GitHub Secrets）。凭据不属于 Dockerfile 配置，不会明文写入仓库、构建参数、镜像标签或工作流日志。
 
 一个仓库对应一个 Docker Hub 镜像仓库。本模板默认使用仓库根目录的 `Dockerfile` 和 `.` 构建上下文。
 
@@ -43,6 +43,8 @@ CMD ["/bin/sh"]
 ```
 
 ### 三个保留配置项
+
+`IMAGE_NAME` 是本 GitHub 仓库唯一对应的 Docker Hub 仓库名，不能填写多个名称或逗号分隔的列表。调整镜像构建内容时保持它不变；需要发布到另一个 Docker Hub 仓库，应建立另一个 GitHub 仓库。
 
 | ARG | 用途 | 示例 |
 |---|---|---|
@@ -138,6 +140,8 @@ CMD ["python", "app.py"]
 切换上述镜像方案时，只需要修改 Dockerfile。工作流会按新的配置重新生成构建矩阵和标签。
 
 ## 3. Docker Hub 一次性凭据配置
+
+敏感值只能保存在 GitHub Repository Secrets 中。Docker Hub 用户名和访问令牌不会写入 Dockerfile、README、构建参数或 Docker 镜像标签。不要在聊天、提交信息或 Actions 日志中复制凭据。
 
 进入 GitHub 仓库：
 
