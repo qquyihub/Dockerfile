@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+: "${IMAGE_TO_TEST:?工作流必须提供 IMAGE_TO_TEST}"
+: "${IMAGE_PLATFORM:?工作流必须提供 IMAGE_PLATFORM}"
+
+echo "Testing ${IMAGE_TO_TEST} on ${IMAGE_PLATFORM}"
+
+# 按实际镜像修改以下命令：
+# 例如适用于包含 shell 的基础镜像：
+# docker run --rm --platform "${IMAGE_PLATFORM}" \
+#   --entrypoint /bin/sh "${IMAGE_TO_TEST}" -ec 'echo smoke test passed'
+
+# 通用的最低限度检查：确保构建结果存在且 Docker 能读取镜像配置。
+docker image inspect "${IMAGE_TO_TEST}" >/dev/null
+
+echo "镜像存在性检查通过。请添加适合该镜像的真实运行测试。"
