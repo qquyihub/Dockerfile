@@ -1,0 +1,19 @@
+# Git metadata and editor files
+.git
+.github
+.vscode
+.idea
+*.swp
+*.swo
+.DS_Store
+
+# Local build outputs and reports
+coverage
+reports
+validation-results
+*.log
+
+# Local secrets / environment files
+.env
+.env.*
+!.env.example
