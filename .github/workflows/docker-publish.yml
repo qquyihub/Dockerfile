@@ -1,0 +1,509 @@
+name: Docker Image Build and Publish
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "**"
+      - ".github/workflows/docker-publish.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "**"
+      - ".github/workflows/docker-publish.yml"
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      dockerfile:
+        description: "Dockerfile 相对仓库根目录的路径"
+        required: false
+        default: "Dockerfile"
+        type: string
+      context:
+        description: "Docker 构建上下文目录（相对仓库根目录）"
+        required: false
+        default: "."
+        type: string
+      platforms:
+        description: "构建平台：linux/amd64、linux/arm64 或两者逗号分隔"
+        required: false
+        default: "linux/amd64,linux/arm64"
+        type: string
+      tags:
+        description: "Docker Hub 标签，支持逗号或换行分隔，例如 latest,1.0.0,stable"
+        required: false
+        default: "latest"
+        type: string
+      build_args:
+        description: "非敏感构建参数，每行一个 KEY=VALUE；不要在这里填写密码或令牌"
+        required: false
+        default: ""
+        type: string
+      publish:
+        description: "验证通过后是否推送到 Docker Hub"
+        required: true
+        default: true
+        type: boolean
+
+# PR 只验证，不推送；发布任务仅申请完成发布所需的 OIDC 权限。
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-image-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: 检查构建配置并固定构建依赖
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      dockerfile: ${{ steps.config.outputs.dockerfile }}
+      context: ${{ steps.config.outputs.context }}
+      platforms: ${{ steps.config.outputs.platforms }}
+      platform_matrix: ${{ steps.config.outputs.platform_matrix }}
+      build_args: ${{ steps.config.outputs.build_args }}
+      image: ${{ steps.config.outputs.image }}
+      tags: ${{ steps.config.outputs.tags }}
+      publish_enabled: ${{ steps.config.outputs.publish_enabled }}
+      buildkit_image: ${{ steps.buildkit.outputs.image }}
+      qemu_image: ${{ steps.qemu.outputs.image }}
+      sbom_generator_image: ${{ steps.sbom.outputs.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 固定 BuildKit 镜像 digest
+        id: buildkit
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          inspect="$(docker buildx imagetools inspect moby/buildkit:buildx-stable-1)"
+          digest="$(awk '$1 == "Digest:" { print $2; exit }' <<< "${inspect}")"
+          [[ "${digest}" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::无法解析 BuildKit 镜像 digest。"
+            exit 1
+          }
+          echo "image=moby/buildkit@${digest}" >> "${GITHUB_OUTPUT}"
+
+      - name: 固定 QEMU binfmt 镜像 digest
+        id: qemu
+        shell: bash
+        env:
+          PLATFORMS_INPUT: ${{ inputs.platforms || vars.BUILD_PLATFORMS || 'linux/amd64,linux/arm64' }}
+        run: |
+          set -Eeuo pipefail
+          if [[ "${PLATFORMS_INPUT}" == "linux/amd64" ]]; then
+            echo "image=" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          inspect="$(docker buildx imagetools inspect docker.io/tonistiigi/binfmt:latest)"
+          digest="$(awk '$1 == "Digest:" { print $2; exit }' <<< "${inspect}")"
+          [[ "${digest}" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::无法解析 QEMU binfmt 镜像 digest。"
+            exit 1
+          }
+          echo "image=docker.io/tonistiigi/binfmt@${digest}" >> "${GITHUB_OUTPUT}"
+
+      - name: 固定 BuildKit SBOM 生成器 digest
+        id: sbom
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          inspect="$(docker buildx imagetools inspect docker/buildkit-syft-scanner:stable-1)"
+          digest="$(awk '$1 == "Digest:" { print $2; exit }' <<< "${inspect}")"
+          [[ "${digest}" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::无法解析 SBOM 生成器镜像 digest。"
+            exit 1
+          }
+          echo "image=docker/buildkit-syft-scanner@${digest}" >> "${GITHUB_OUTPUT}"
+
+      - name: 校验输入并生成构建计划
+        id: config
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          COMMIT_SHA: ${{ github.sha }}
+          DOCKERFILE_INPUT: ${{ inputs.dockerfile || vars.DOCKERFILE_PATH || 'Dockerfile' }}
+          CONTEXT_INPUT: ${{ inputs.context || vars.BUILD_CONTEXT || '.' }}
+          PLATFORMS_INPUT: ${{ inputs.platforms || vars.BUILD_PLATFORMS || 'linux/amd64,linux/arm64' }}
+          TAGS_INPUT: ${{ inputs.tags || vars.DEFAULT_TAGS || 'latest,main' }}
+          BUILD_ARGS_INPUT: ${{ inputs.build_args || vars.BUILD_ARGS }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          IMAGE_NAME: ${{ vars.IMAGE_NAME }}
+        run: |
+          set -Eeuo pipefail
+
+          publish_enabled=true
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            publish_enabled=false
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" && "${PUBLISH_INPUT}" != "true" ]]; then
+            publish_enabled=false
+          fi
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${publish_enabled}" == "true" && "${REF_NAME}" != "refs/heads/main" ]]; then
+            echo "::error::安全策略要求发布任务只能从 main 分支手动运行。"
+            exit 1
+          fi
+
+          # 仅允许仓库内的相对路径，禁止远程 context、绝对路径和目录穿越。
+          validate_relative_path() {
+            local value="$1"
+            local label="$2"
+            if [[ -z "${value}" || "${value}" == /* || "${value}" == .. || "${value}" == ../* || "${value}" == */../* || "${value}" == */.. ]]; then
+              echo "::error::${label} 必须是仓库内的相对路径，且不能包含目录穿越。"
+              exit 1
+            fi
+          }
+          validate_relative_path "${DOCKERFILE_INPUT}" "Dockerfile 路径"
+          validate_relative_path "${CONTEXT_INPUT}" "构建上下文"
+          [[ -f "${GITHUB_WORKSPACE}/${DOCKERFILE_INPUT}" ]] || {
+            echo "::error::找不到 Dockerfile：${DOCKERFILE_INPUT}"
+            exit 1
+          }
+          [[ -d "${GITHUB_WORKSPACE}/${CONTEXT_INPUT}" ]] || {
+            echo "::error::找不到构建上下文目录：${CONTEXT_INPUT}"
+            exit 1
+          }
+          workspace_real="$(realpath -e "${GITHUB_WORKSPACE}")"
+          dockerfile_real="$(realpath -e "${GITHUB_WORKSPACE}/${DOCKERFILE_INPUT}")"
+          context_real="$(realpath -e "${GITHUB_WORKSPACE}/${CONTEXT_INPUT}")"
+          case "${dockerfile_real}" in
+            "${workspace_real}"/*) ;;
+            *) echo "::error::Dockerfile 不能通过符号链接指向仓库外部。"; exit 1 ;;
+          esac
+          case "${context_real}" in
+            "${workspace_real}"|"${workspace_real}"/*) ;;
+            *) echo "::error::构建上下文不能通过符号链接指向仓库外部。"; exit 1 ;;
+          esac
+
+          case "${PLATFORMS_INPUT}" in
+            linux/amd64)
+              platform_matrix='[{"platform":"linux/amd64","cache_scope":"linux-amd64"}]'
+              ;;
+            linux/arm64)
+              platform_matrix='[{"platform":"linux/arm64","cache_scope":"linux-arm64"}]'
+              ;;
+            linux/amd64,linux/arm64)
+              platform_matrix='[{"platform":"linux/amd64","cache_scope":"linux-amd64"},{"platform":"linux/arm64","cache_scope":"linux-arm64"}]'
+              ;;
+            *)
+              echo "::error::平台仅支持 linux/amd64、linux/arm64 或 linux/amd64,linux/arm64。"
+              exit 1
+              ;;
+          esac
+
+          cleaned_args=""
+          while IFS= read -r line || [[ -n "${line}" ]]; do
+            line="${line%$'\r'}"
+            [[ -z "${line}" ]] && continue
+            [[ "${line}" =~ ^[[:space:]]*# ]] && continue
+            [[ "${line}" =~ ^[A-Za-z_][A-Za-z0-9_]*=.*$ ]] || {
+              echo "::error::构建参数格式无效：${line%%=*}；每行必须是 KEY=VALUE。"
+              exit 1
+            }
+            cleaned_args+="${line}"$'\n'
+          done <<< "${BUILD_ARGS_INPUT}"
+
+          image=""
+          tags_output=""
+          if [[ "${publish_enabled}" == "true" ]]; then
+            [[ -n "${DOCKERHUB_USERNAME}" ]] || { echo "::error::缺少 Repository secret：DOCKERHUB_USERNAME。"; exit 1; }
+            [[ -n "${DOCKERHUB_TOKEN}" ]] || { echo "::error::缺少 Repository secret：DOCKERHUB_TOKEN。"; exit 1; }
+            [[ -n "${IMAGE_NAME}" ]] || { echo "::error::缺少 Repository variable：IMAGE_NAME。"; exit 1; }
+            [[ "${DOCKERHUB_USERNAME}" =~ ^[a-z0-9]+([._-][a-z0-9]+)*$ ]] || {
+              echo "::error::DOCKERHUB_USERNAME 必须是小写 Docker Hub 用户名或组织名。"
+              exit 1
+            }
+            [[ "${IMAGE_NAME}" =~ ^[a-z0-9]+([._-][a-z0-9]+)*$ ]] || {
+              echo "::error::IMAGE_NAME 必须是小写 Docker Hub 仓库名，不要填写用户名、斜杠或标签。"
+              exit 1
+            }
+            image="${DOCKERHUB_USERNAME}/${IMAGE_NAME}"
+
+            # 手动运行可提供标签；push/schedule 使用 DEFAULT_TAGS。额外始终附加不可变 SHA 标签。
+            input_tags="${TAGS_INPUT}"
+            declare -A seen_tags=()
+            tag_list=()
+            while IFS= read -r tag; do
+              tag="$(sed -E 's/^[[:space:]]+|[[:space:]]+$//g' <<< "${tag}")"
+              [[ -z "${tag}" ]] && continue
+              [[ "${tag}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || {
+                echo "::error::Docker 标签格式无效：${tag}"
+                exit 1
+              }
+              if [[ -z "${seen_tags[${tag}]+x}" ]]; then
+                tag_list+=("${tag}")
+                seen_tags["${tag}"]=1
+              fi
+            done < <(tr ',' '\n' <<< "${input_tags}")
+
+            short_sha="${COMMIT_SHA:0:12}"
+            sha_tag="sha-${short_sha}"
+            if [[ -z "${seen_tags[${sha_tag}]+x}" ]]; then
+              tag_list+=("${sha_tag}")
+            fi
+            [[ "${#tag_list[@]}" -gt 0 ]] || { echo "::error::没有生成任何镜像标签。"; exit 1; }
+            for tag in "${tag_list[@]}"; do
+              tags_output+="${image}:${tag}"$'\n'
+            done
+          fi
+
+          echo "dockerfile=${DOCKERFILE_INPUT}" >> "${GITHUB_OUTPUT}"
+          echo "context=${CONTEXT_INPUT}" >> "${GITHUB_OUTPUT}"
+          echo "platforms=${PLATFORMS_INPUT}" >> "${GITHUB_OUTPUT}"
+          echo "platform_matrix=${platform_matrix}" >> "${GITHUB_OUTPUT}"
+          echo "image=${image}" >> "${GITHUB_OUTPUT}"
+          echo "publish_enabled=${publish_enabled}" >> "${GITHUB_OUTPUT}"
+
+          # 多行输出使用随机 delimiter，避免构建参数内容意外终止 GITHUB_OUTPUT 区块。
+          delimiter="OUTPUT_$(openssl rand -hex 16)"
+          {
+            echo "build_args<<${delimiter}"
+            printf '%s' "${cleaned_args}"
+            echo
+            echo "${delimiter}"
+          } >> "${GITHUB_OUTPUT}"
+          delimiter="TAGS_$(openssl rand -hex 16)"
+          {
+            echo "tags<<${delimiter}"
+            printf '%s' "${tags_output}"
+            echo
+            echo "${delimiter}"
+          } >> "${GITHUB_OUTPUT}"
+
+  validate:
+    name: 构建与扫描 ${{ matrix.platform }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.platform_matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 登录 Docker Hub（仅可信发布事件）
+        if: ${{ needs.plan.outputs.publish_enabled == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: 设置 QEMU（仅 ARM64）
+        if: ${{ matrix.platform == 'linux/arm64' }}
+        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+        with:
+          image: ${{ needs.plan.outputs.qemu_image }}
+
+      - name: 设置 Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        with:
+          version: v0.39.1
+          driver-opts: image=${{ needs.plan.outputs.buildkit_image }}
+
+      - name: 安装 Trivy 并校验发布校验和
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          version="0.77.0"
+          archive="trivy_${version}_Linux-64bit.tar.gz"
+          curl --retry 3 --retry-all-errors --retry-delay 2 -fsSLo "/tmp/${archive}" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${version}/${archive}"
+          curl --retry 3 --retry-all-errors --retry-delay 2 -fsSLo /tmp/trivy_checksums.txt \
+            "https://github.com/aquasecurity/trivy/releases/download/v${version}/trivy_${version}_checksums.txt"
+          (cd /tmp && grep " ${archive}$" trivy_checksums.txt | sha256sum -c -)
+          tar -xzf "/tmp/${archive}" -C /tmp trivy
+          sudo install /tmp/trivy /usr/local/bin/trivy
+          trivy --version
+
+      - name: 构建当前平台镜像
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./${{ needs.plan.outputs.context }}
+          file: ./${{ needs.plan.outputs.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          tags: local/image-builder:validate-${{ matrix.cache_scope }}
+          build-args: ${{ needs.plan.outputs.build_args }}
+          cache-from: type=gha,scope=validate-${{ matrix.cache_scope }}
+          cache-to: ${{ needs.plan.outputs.publish_enabled == 'true' && format('type=gha,mode=max,scope=validate-{0}', matrix.cache_scope) || '' }}
+
+      - name: 执行漏洞与敏感信息扫描
+        shell: bash
+        env:
+          IMAGE_TO_SCAN: local/image-builder:validate-${{ matrix.cache_scope }}
+          SAFE_PLATFORM: ${{ matrix.cache_scope }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p validation-results
+          trivy image --scanners vuln,secret --severity HIGH,CRITICAL \
+            --format json --output "validation-results/trivy-${SAFE_PLATFORM}.json" \
+            --exit-code 0 "${IMAGE_TO_SCAN}"
+          trivy image --scanners secret --severity HIGH,CRITICAL \
+            --exit-code 1 "${IMAGE_TO_SCAN}" \
+            2>&1 | tee "validation-results/trivy-secret-gate-${SAFE_PLATFORM}.txt"
+          trivy image --scanners vuln --pkg-types os,library --ignore-unfixed \
+            --severity HIGH,CRITICAL --exit-code 1 "${IMAGE_TO_SCAN}" \
+            2>&1 | tee "validation-results/trivy-vulnerability-gate-${SAFE_PLATFORM}.txt"
+
+      - name: 执行可选的镜像功能测试
+        if: ${{ hashFiles('scripts/smoke-test.sh') != '' }}
+        shell: bash
+        env:
+          IMAGE_TO_TEST: local/image-builder:validate-${{ matrix.cache_scope }}
+          IMAGE_PLATFORM: ${{ matrix.platform }}
+        run: bash scripts/smoke-test.sh
+
+      - name: 生成平台 SBOM
+        shell: bash
+        env:
+          IMAGE_TO_SCAN: local/image-builder:validate-${{ matrix.cache_scope }}
+          SAFE_PLATFORM: ${{ matrix.cache_scope }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p validation-results
+          trivy image --format cyclonedx \
+            --output "validation-results/sbom-${SAFE_PLATFORM}.cdx.json" "${IMAGE_TO_SCAN}"
+
+      - name: 上传平台验证报告
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: validation-${{ matrix.cache_scope }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: validation-results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  publish:
+    name: 发布多架构镜像并签名
+    needs:
+      - plan
+      - validate
+    if: ${{ needs.plan.outputs.publish_enabled == 'true' && needs.validate.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 登录 Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: 设置 QEMU（仅多架构或 ARM64）
+        if: ${{ needs.plan.outputs.platforms != 'linux/amd64' }}
+        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+        with:
+          image: ${{ needs.plan.outputs.qemu_image }}
+
+      - name: 设置 Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        with:
+          version: v0.39.1
+          driver-opts: image=${{ needs.plan.outputs.buildkit_image }}
+
+      - name: 安装 Trivy 并校验发布校验和
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          version="0.77.0"
+          archive="trivy_${version}_Linux-64bit.tar.gz"
+          curl --retry 3 --retry-all-errors --retry-delay 2 -fsSLo "/tmp/${archive}" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${version}/${archive}"
+          curl --retry 3 --retry-all-errors --retry-delay 2 -fsSLo /tmp/trivy_checksums.txt \
+            "https://github.com/aquasecurity/trivy/releases/download/v${version}/trivy_${version}_checksums.txt"
+          (cd /tmp && grep " ${archive}$" trivy_checksums.txt | sha256sum -c -)
+          tar -xzf "/tmp/${archive}" -C /tmp trivy
+          sudo install /tmp/trivy /usr/local/bin/trivy
+          trivy --version
+
+      - name: 构建并推送多架构镜像
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./${{ needs.plan.outputs.context }}
+          file: ./${{ needs.plan.outputs.dockerfile }}
+          platforms: ${{ needs.plan.outputs.platforms }}
+          push: true
+          pull: true
+          build-args: ${{ needs.plan.outputs.build_args }}
+          tags: ${{ needs.plan.outputs.tags }}
+          labels: |
+            org.opencontainers.image.title=${{ github.event.repository.name }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ github.event.head_commit.timestamp || '' }}
+          sbom: generator=${{ needs.plan.outputs.sbom_generator_image }}
+          provenance: mode=max
+          cache-from: |
+            type=gha,scope=validate-linux-amd64
+            type=gha,scope=validate-linux-arm64
+          cache-to: type=gha,mode=max,scope=publish
+
+      - name: 扫描最终镜像 digest 并生成 CycloneDX SBOM
+        id: audit
+        shell: bash
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+          image_ref="${IMAGE}@${DIGEST}"
+          mkdir -p final-image-report
+          trivy image --scanners vuln,secret --severity HIGH,CRITICAL \
+            --format json --output final-image-report/trivy-high-critical.json \
+            --exit-code 0 "${image_ref}"
+          trivy image --scanners secret --severity HIGH,CRITICAL \
+            --exit-code 1 "${image_ref}" \
+            2>&1 | tee final-image-report/trivy-secret-gate.txt
+          trivy image --scanners vuln --pkg-types os,library --ignore-unfixed \
+            --severity HIGH,CRITICAL --exit-code 1 "${image_ref}" \
+            2>&1 | tee final-image-report/trivy-vulnerability-gate.txt
+          trivy image --format cyclonedx \
+            --output final-image-report/sbom.cdx.json "${image_ref}"
+          printf '%s\n' "${image_ref}" > final-image-report/image-digest.txt
+
+      - name: 安装 Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: 对镜像 digest 签名并签署 SBOM 证明
+        shell: bash
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -Eeuo pipefail
+          image_ref="${IMAGE}@${DIGEST}"
+          cosign sign --yes "${image_ref}"
+          cosign attest --yes --type cyclonedx \
+            --predicate final-image-report/sbom.cdx.json "${image_ref}"
+          cosign version
+
+      - name: 上传最终镜像审计报告
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: final-image-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: final-image-report/
+          if-no-files-found: warn
+          retention-days: 90
