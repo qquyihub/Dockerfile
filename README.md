@@ -1,164 +1,222 @@
-# GitHub Docker 镜像构建与发布模板
+# 通用 GitHub Docker 镜像构建与发布
 
-一个可复用的 GitHub Actions Docker 镜像构建模板。参考 [`qquyihub/Custom-PostgreSQL-image`](https://github.com/qquyihub/Custom-PostgreSQL-image) 的自动化与安全门禁思路，但不绑定 PostgreSQL、pglayers 或任何特定应用。
+本仓库提供通用 Docker 镜像构建模板。设计参考 [`qquyihub/Custom-PostgreSQL-image`](https://github.com/qquyihub/Custom-PostgreSQL-image)，但不绑定 PostgreSQL、pglayers 或某一种应用。
 
-**仓库只负责 Docker 镜像构建、验证、扫描、签名和发布到 Docker Hub。** 不负责部署容器、编排服务、初始化业务数据或执行数据库迁移。
+## 核心原则：只修改 Dockerfile
 
-## 功能
+**每个项目只需要修改仓库根目录的 `Dockerfile`。** GitHub Actions 会自动读取 Dockerfile 第一个 `FROM` 之前的全局 `ARG`，从中发现镜像名称、标签、目标架构以及全部构建参数。
 
-- 使用仓库中的 Dockerfile 构建任意 Docker 镜像。
-- 支持自定义 Dockerfile 路径和构建上下文。
-- 支持公开构建参数（每行一个 `KEY=VALUE`）。
-- 默认构建 `linux/amd64` 与 `linux/arm64`，也可选择单一架构。
-- Pull Request 只构建、扫描和测试，不登录 Docker Hub、不推送镜像。
-- 推送到 `main`、定时运行或手动运行时，可在验证通过后发布镜像。
-- GitHub Actions 外部依赖固定到完整 40 位 commit SHA。
-- 构建前解析并固定 BuildKit、QEMU 和 SBOM 生成器镜像的 digest。
-- 每个目标架构分别构建并运行 Trivy 漏洞/敏感信息扫描。
-- 可选运行仓库自定义的 `scripts/smoke-test.sh`。
-- 发布时生成 SBOM 和 provenance；推送后按不可变 digest 复查漏洞并生成 CycloneDX SBOM。
-- 使用 GitHub OIDC / Sigstore Cosign 对镜像 digest 签名，并将 CycloneDX SBOM 作为 attestation。
-- 每次构建保存验证报告；不自动删除 Docker Hub 标签。
+换一种基础镜像、增加系统依赖、复制应用文件、改变启动命令、调整标签或切换构建架构，都在 Dockerfile 中完成。不需要为每个镜像去修改 workflow、Repository Variables 或手动运行输入。
 
-## 仓库结构
+唯一需要在仓库初始化时配置的是 Docker Hub 发布凭据（两个 Secrets）；凭据不属于镜像构建配置。
 
-| 路径 | 用途 |
-|---|---|
-| `Dockerfile` | 示例 Dockerfile；按实际镜像内容修改 |
-| `.dockerignore` | 控制 Docker 构建上下文 |
-| `.github/workflows/docker-publish.yml` | 通用构建、验证和发布流程 |
-| `.github/dependabot.yml` | 每周检查 GitHub Actions 依赖更新 |
-| `tests/smoke-test.sh.example` | 可选功能测试脚本示例 |
-| `AGENTS.md` | 后续维护和自动化修改约束 |
+一个仓库对应一个 Docker Hub 镜像仓库。本模板默认使用仓库根目录的 `Dockerfile` 和 `.` 构建上下文。
 
-## 一、准备 Dockerfile
+## 1. Dockerfile 配置格式
 
-将实际构建命令写入仓库中的 `Dockerfile`。模板附带一个最小 Alpine 示例：
+在 Dockerfile 的**第一个 FROM 之前**放置以下配置：
 
 ```dockerfile
-FROM alpine:latest
+# syntax=docker/dockerfile:1.7
 
-ARG APP_VERSION=dev
-LABEL org.opencontainers.image.version="$APP_VERSION"
+# 必填：Docker Hub 仓库名，不包含用户名、斜杠和标签
+ARG IMAGE_NAME=my-image
+
+# 发布标签，逗号分隔
+ARG IMAGE_TAGS=latest,stable
+
+# 目标平台
+ARG BUILD_PLATFORMS=linux/amd64,linux/arm64
+
+# 普通构建参数，也在这里声明
+ARG BASE_IMAGE=alpine:3.21
+ARG APP_VERSION=1.0.0
+
+FROM ${BASE_IMAGE}
+
+# 全局 ARG 在具体构建 stage 中需要再次声明才能引用
+ARG APP_VERSION
 
 RUN apk add --no-cache ca-certificates
+LABEL org.opencontainers.image.version="${APP_VERSION}"
 CMD ["/bin/sh"]
 ```
 
-你可以替换为 Node.js、Python、Nginx、PostgreSQL、Redis 或其他任意镜像的构建内容。工作流不解析业务 Dockerfile 的内部逻辑，也不会自动安装应用依赖。
+### 三个保留配置项
 
-生产环境建议在 `FROM` 中使用经过审核的固定版本或 `image:tag@sha256:digest`，避免上游可变标签在验证与发布之间发生变化。不要在 Dockerfile 或仓库文件中写入密码、访问令牌、私钥等敏感信息。
-
-## 二、配置 Docker Hub 凭据
-
-进入 GitHub 仓库：**Settings → Secrets and variables → Actions → Secrets**。
-
-添加以下 Repository secrets：
-
-| Secret | 必填 | 内容 |
+| ARG | 用途 | 示例 |
 |---|---|---|
-| `DOCKERHUB_USERNAME` | 发布时必填 | Docker Hub 用户名或组织命名空间 |
-| `DOCKERHUB_TOKEN` | 发布时必填 | Docker Hub Access Token，需具备目标仓库的推送权限 |
+| `IMAGE_NAME` | Docker Hub 仓库名 | `my-app` |
+| `IMAGE_TAGS` | 要推送的标签，逗号分隔 | `latest,1.2.0,stable` |
+| `BUILD_PLATFORMS` | 目标 CPU 架构 | `linux/amd64,linux/arm64` |
 
-请使用 Docker Hub Access Token，不要使用账户登录密码。不要将 Secret 写入 Dockerfile、构建参数、README 或提交记录。
+支持的平台值：
 
-## 三、配置 Repository variables
+- `linux/amd64`
+- `linux/arm64`
+- `linux/amd64,linux/arm64`
 
-进入 **Settings → Secrets and variables → Actions → Variables**。
+不允许其他平台组合；如果需要增加架构，需要同步扩展工作流中的构建、QEMU 和验证矩阵。
 
-| Variable | 必填 | 默认值 | 说明 |
-|---|---|---|---|
-| `IMAGE_NAME` | 发布时必填 | 无 | Docker Hub 仓库名，只填写仓库名本身，例如 `my-app`；不填写命名空间、斜杠或标签 |
-| `DOCKERFILE_PATH` | 否 | `Dockerfile` | Dockerfile 相对仓库根目录的路径 |
-| `BUILD_CONTEXT` | 否 | `.` | 构建上下文目录，相对仓库根目录 |
-| `BUILD_PLATFORMS` | 否 | `linux/amd64,linux/arm64` | 只支持 `linux/amd64`、`linux/arm64` 或两者组合 |
-| `DEFAULT_TAGS` | 否 | `latest,main` | push 和 schedule 事件发布的标签，逗号分隔 |
-| `BUILD_ARGS` | 否 | 空 | 非敏感构建参数，每行一个 `KEY=VALUE` |
+### 普通构建参数自动发现
 
-`IMAGE_NAME`、`DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN` 组成最终镜像名：
-
-```text
-<DOCKERHUB_USERNAME>/<IMAGE_NAME>:<TAG>
-```
+除三个保留配置项外，工作流会将第一个 `FROM` 之前声明的所有 `ARG` 自动作为 BuildKit 构建参数传入。
 
 例如：
 
-```bash
-docker pull uyihub/example-app:latest
+```dockerfile
+ARG BASE_IMAGE=debian:bookworm-slim
+ARG NODE_VERSION=22
+ARG APP_VERSION=2.5.0
+
+FROM ${BASE_IMAGE}
+
+ARG NODE_VERSION
+ARG APP_VERSION
+
+# 后续按你的镜像需求编写安装、复制和启动指令
 ```
 
-不要把 `DOCKERHUB_USERNAME` 放入 `IMAGE_NAME`，也不要在变量中填写完整镜像标签。
+如果某个全局 ARG 需要在构建阶段中使用，必须在对应的 stage 里再次声明，例如 `ARG APP_VERSION`。仅放在第一个 FROM 之前的 ARG 不会自动进入后续 stage 的变量作用域。
 
-## 四、运行方式
+解析器要求全局 ARG 使用一行一个的标准写法：
 
-### 自动运行
+```dockerfile
+ARG NAME=value
+```
 
-- 推送到 `main`：执行多架构构建与发布。
-- 向 `main` 提交 Pull Request：只构建、扫描和可选测试，不推送。
-- 每周定时运行：重新构建并发布，便于获取基础镜像上游更新。
+不要在同一个 ARG 行中声明多个变量，也不要将内嵌换行放入 ARG 值。构建参数不得包含密码、令牌、私钥或其他秘密。
 
-工作流由 `.github/workflows/docker-publish.yml` 管理。需要调整触发分支或频率时，修改该文件中的 `on` 配置。
+## 2. 更换不同需求的镜像
 
-### 手动运行
+### 示例 A：Alpine 基础工具镜像
 
-进入 **Actions → Docker Image Build and Publish → Run workflow**。
+```dockerfile
+ARG IMAGE_NAME=base-tools
+ARG IMAGE_TAGS=latest,alpine
+ARG BUILD_PLATFORMS=linux/amd64,linux/arm64
+ARG BASE_IMAGE=alpine:3.21
 
-| 输入 | 示例 | 说明 |
-|---|---|---|
-| `dockerfile` | `Dockerfile` | Dockerfile 路径，相对仓库根目录 |
-| `context` | `.` | 构建上下文目录 |
-| `platforms` | `linux/amd64,linux/arm64` | 一个或两个目标平台 |
-| `tags` | `latest,1.0.0,stable` | 镜像标签，支持逗号或换行分隔 |
-| `build_args` | `APP_VERSION=1.0.0` | 非敏感构建参数，每行一个 |
-| `publish` | `true` | `true` 表示验证通过后推送；`false` 只验证不发布 |
+FROM ${BASE_IMAGE}
+RUN apk add --no-cache bash curl ca-certificates
+CMD ["/bin/sh"]
+```
 
-手动发布只能从 `main` 分支启动。每次发布还会自动附加 `sha-<提交短 SHA>` 标签，便于定位具体源码版本。
+### 示例 B：Debian 运行环境
 
-## 五、启用可选功能测试
+```dockerfile
+ARG IMAGE_NAME=debian-runtime
+ARG IMAGE_TAGS=latest,bookworm
+ARG BUILD_PLATFORMS=linux/amd64,linux/arm64
+ARG BASE_IMAGE=debian:bookworm-slim
 
-通用工作流无法自动知道每个镜像的健康检查方式、启动参数和业务协议。因此，只有在仓库存在 `scripts/smoke-test.sh` 时，才会在各目标架构构建完成后运行它。
+FROM ${BASE_IMAGE}
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+CMD ["/bin/sh"]
+```
 
-复制 `tests/smoke-test.sh.example` 为 `scripts/smoke-test.sh`，再根据实际镜像修改。脚本可使用以下环境变量：
+### 示例 C：自定义应用镜像
 
-- `IMAGE_TO_TEST`：当前待验证的本地镜像标签。
-- `IMAGE_PLATFORM`：当前目标平台，例如 `linux/arm64`。
+```dockerfile
+ARG IMAGE_NAME=my-service
+ARG IMAGE_TAGS=latest,1.0.0
+ARG BUILD_PLATFORMS=linux/amd64
+ARG BASE_IMAGE=python:3.13-slim
+ARG APP_VERSION=1.0.0
 
-测试脚本运行在 GitHub Actions Runner 上，可以使用 Docker CLI 启动临时容器并检查其行为。不要将真实生产数据或生产凭据放入测试脚本。
+FROM ${BASE_IMAGE}
+ARG APP_VERSION
+WORKDIR /app
+COPY . /app
+RUN pip install --no-cache-dir -r requirements.txt
+LABEL org.opencontainers.image.version="${APP_VERSION}"
+CMD ["python", "app.py"]
+```
 
-## 六、镜像安全与验证规则
+切换上述镜像方案时，只需要修改 Dockerfile。工作流会按新的配置重新生成构建矩阵和标签。
 
-1. Pull Request 不获取 Docker Hub Secret，不执行发布操作。
-2. 所有外部 GitHub Actions 使用完整 40 位 SHA 固定版本，并保留版本注释。
-3. BuildKit、QEMU binfmt 和 SBOM 生成器镜像在工作流开始时解析 digest，后续步骤使用固定 digest。
-4. 每个目标架构独立构建；Trivy 检查 HIGH、CRITICAL 漏洞和敏感信息。
-5. 对有修复版本的 OS / 应用库 HIGH、CRITICAL 漏洞执行阻断；无修复版本的问题保留在报告中，不作为同一阻断条件。
-6. 发布前所有目标平台均须验证成功；任一平台失败则不发布多架构镜像。
-7. 发布时生成 BuildKit SBOM 和 provenance；发布后再按不可变 digest 扫描，并生成 CycloneDX SBOM。
-8. 发布后使用 GitHub OIDC 进行 Cosign keyless 签名，SBOM 作为 attestation 附加到镜像 digest。
-9. 构建报告保留 30 天，发布后审计报告保留 90 天。
-10. 本模板不自动删除 Docker Hub 标签，避免通用场景下误删用户仍在使用的镜像版本。
+## 3. Docker Hub 一次性凭据配置
 
-**重要限制：** 镜像推送发生在发布后 digest 复查之前。如果发布后扫描失败，工作流会标记失败，但已推送的标签不会自动回滚或删除。应以该次 Actions 报告和不可变 digest 为准，修复后重新发布。
+进入 GitHub 仓库：
 
-## 七、拉取与验证镜像
+**Settings → Secrets and variables → Actions → Secrets**
+
+添加：
+
+| Secret | 内容 |
+|---|---|
+| `DOCKERHUB_USERNAME` | Docker Hub 用户名或组织命名空间 |
+| `DOCKERHUB_TOKEN` | Docker Hub Access Token，需有目标仓库推送权限 |
+
+例如，当 `DOCKERHUB_USERNAME=uyihub`、Dockerfile 中 `ARG IMAGE_NAME=my-service` 时，生成的镜像为：
+
+```text
+uyihub/my-service:latest
+uyihub/my-service:1.0.0
+uyihub/my-service:sha-<提交短 SHA>
+```
+
+不需要设置 `IMAGE_NAME`、`BUILD_PLATFORMS`、`DEFAULT_TAGS` 等 Repository Variables。镜像仓库名、标签、平台和构建参数都以 Dockerfile 为准。
+
+如果 Docker Hub 用户名或组织发生变化，只需更新凭据 Secret；不要把访问令牌写进 Dockerfile。
+
+## 4. 自动构建与发布规则
+
+| 触发方式 | 行为 |
+|---|---|
+| 推送到 `main` | 读取 Dockerfile → 构建 → 扫描 → 发布 |
+| Pull Request 到 `main` | 构建、扫描、可选冒烟测试，不登录、不推送 |
+| 每周定时任务 | 按当前 Dockerfile 配置重新构建并发布 |
+| 手动 Run workflow | 从 `main` 读取 Dockerfile 配置并发布 |
+
+发布标签由 `IMAGE_TAGS` 决定，并自动附加一个 `sha-<提交短 SHA>` 标签。所有标签指向同一次构建产生的多架构镜像。
+
+工作流固定使用仓库根目录的 `Dockerfile` 和根目录构建上下文。因此，Dockerfile 中的 `COPY`、`ADD` 路径均相对于仓库根目录。
+
+## 5. 可选功能测试
+
+不同镜像的启动方式和健康检查不同，模板不会猜测应用协议。如果需要真实运行测试，可以复制 `tests/smoke-test.sh.example` 为 `scripts/smoke-test.sh` 并按镜像功能编写检查。
+
+工作流会在每个目标架构验证后运行脚本，并提供：
+
+- `IMAGE_TO_TEST`：本次构建的本地镜像名称。
+- `IMAGE_PLATFORM`：当前目标平台。
+
+没有 `scripts/smoke-test.sh` 时会跳过这一步。
+
+## 6. 安全、验证与发布
+
+- 所有外部 GitHub Actions 均固定为完整 40 位 SHA，并保留版本注释。
+- BuildKit、QEMU binfmt、SBOM 生成器镜像在本次工作流中解析 digest，并使用固定 digest。
+- Pull Request 不读取 Docker Hub Secret、不登录、不推送。
+- AMD64 和 ARM64 分别构建、扫描和生成 SBOM；任一平台验证失败就不会进入发布任务。
+- Trivy 扫描 HIGH / CRITICAL 漏洞和敏感信息；有修复版本的 OS / 应用库 HIGH / CRITICAL 漏洞会阻断发布。
+- 发布时生成 BuildKit SBOM 与 provenance。
+- 推送完成后，再按不可变 digest 执行漏洞/敏感信息复查并生成 CycloneDX SBOM。
+- 使用 GitHub OIDC / Cosign 对最终镜像 digest 进行 keyless 签名，并附加 SBOM attestation。
+- 验证报告保留 30 天，发布后审计报告保留 90 天。
+- 不自动删除 Docker Hub 标签，避免误删仍在使用的镜像。
+
+**注意：** 发布后审计发生在镜像推送之后。如果发布后扫描失败，工作流会失败，但已推送的标签不会自动回滚或删除。请根据审计报告修复后重新发布。
+
+## 7. 拉取镜像
 
 ```bash
-# 拉取指定版本
 docker pull <DOCKERHUB_USERNAME>/<IMAGE_NAME>:latest
 
-# 指定架构拉取
+# 多架构镜像会自动选择当前设备适用的架构
 docker pull --platform linux/amd64 <DOCKERHUB_USERNAME>/<IMAGE_NAME>:latest
 docker pull --platform linux/arm64 <DOCKERHUB_USERNAME>/<IMAGE_NAME>:latest
 
-# 查看镜像支持的平台
+# 查看镜像平台和 digest
 docker buildx imagetools inspect <DOCKERHUB_USERNAME>/<IMAGE_NAME>:latest
 ```
 
-默认同时构建 `linux/amd64` 和 `linux/arm64`。Docker 会根据宿主机架构选择合适的镜像；如果配置为单平台，则其他架构无法拉取运行。
+## 8. 验证 Cosign 签名
 
-## 八、Cosign 验证
-
-先安装 Cosign。将下方镜像名和 digest 替换为 Actions 发布任务输出的实际值：
+将仓库所有者、仓库名、镜像名和 digest 替换为实际值：
 
 ```bash
 cosign verify \
@@ -173,18 +231,17 @@ cosign verify-attestation \
   <DOCKERHUB_USERNAME>/<IMAGE_NAME>@sha256:<DIGEST>
 ```
 
-签名绑定不可变 digest，不绑定可变标签。标签更新后，应使用新 digest 验证。
+签名绑定不可变 digest，而不是可变标签。标签更新后应使用新 digest 验证。
 
-## 九、维护说明
+## 9. 维护边界
 
-- 只修改 `Dockerfile` 和构建参数即可改变镜像内容；通常不需要修改发布工作流。
-- 新增或调整构建输入时，必须同步检查 workflow 的输入校验和 README。
-- 不要在 workflow 中写入固定的 Docker Hub 命名空间或仓库名。
-- 不要向 `build_args` 传递密码、令牌、私钥或其他敏感值；构建参数可能进入镜像元数据或构建日志。
-- 新增 Actions 时必须固定到完整 40 位 commit SHA，并保留上游版本注释。
-- 不要使用 `pull_request_target` 执行不可信 Pull Request 中的 Dockerfile 或脚本。
-- 不要把容器部署、数据卷、应用运行环境变量或业务初始化脚本混入本仓库的镜像构建职责。
+- 需要更换镜像内容、标签、目标架构或构建参数时，只修改 Dockerfile。
+- 除仓库首次配置 Docker Hub 两个 Secrets 外，不要求为不同镜像配置 Repository Variables。
+- 不要把密码、访问令牌或私钥写入 ARG；ARG 不是秘密存储机制。
+- 生产基础镜像建议使用版本固定且经过审核的引用；条件允许时使用 digest。
+- 容器部署、运行环境变量、数据卷、服务编排和业务数据初始化不属于本仓库职责。
+- 没有真实运行的测试，不得在提交说明中报告为通过。
 
 ## 许可证
 
-本模板采用 MIT License。Docker 基础镜像、操作系统软件包及其他第三方组件仍受各自许可证约束。
+本模板采用 MIT License。Docker 基础镜像、软件包和其他第三方组件仍受各自许可证约束。
