@@ -17,6 +17,7 @@ ARG APP_VERSION=1.0.0
 
 FROM ${BASE_IMAGE}
 
+ARG IMAGE_NAME
 ARG APP_VERSION
 LABEL org.opencontainers.image.title="${IMAGE_NAME}" \
       org.opencontainers.image.version="${APP_VERSION}" \
