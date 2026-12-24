@@ -10,8 +10,9 @@ ARG IMAGE_TAGS=latest
 # 支持 linux/amd64、linux/arm64 或两者组合
 ARG BUILD_PLATFORMS=linux/amd64,linux/arm64
 #
-# 普通 Docker 构建参数也在这里声明；工作流会自动把第一个 FROM 前的所有 ARG
-# 作为 --build-arg 传入。需要在具体构建阶段使用时，请在对应 stage 中再次声明。
+# 普通、非敏感 Docker 构建参数也在这里声明；工作流会自动把第一个 FROM 前的普通 ARG
+# 作为 --build-arg 传入。禁止在 ARG 中放置密码、令牌、私钥或任何访问凭据。
+# 需要在具体构建阶段使用时，请在对应 stage 中再次声明。
 ARG BASE_IMAGE=alpine:3.21
 ARG APP_VERSION=1.0.0
 
