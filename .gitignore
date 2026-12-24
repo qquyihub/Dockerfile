@@ -1,0 +1,6 @@
+*.log
+.env
+.env.*
+!.env.example
+validation-results/
+.DS_Store
